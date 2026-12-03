@@ -11,6 +11,7 @@ answer_query(university_id, query, db=None, student_id=None, chat_history=None)
 """
 
 import os
+import inspect
 import logging
 from datetime import datetime
 from typing import Optional
@@ -45,9 +46,88 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 FALLBACK_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
 TOP_K = 5
 MAX_MERGED_CHUNKS = 8
+# Reasoning models (e.g. gpt-oss-120b, qwen) count thinking tokens toward the
+# completion budget, so 512 tokens frequently truncates tables/detailed answers.
+ANSWER_MAX_COMPLETION_TOKENS = int(os.getenv("GROQ_MAX_COMPLETION_TOKENS", "4096"))
+HELPER_MAX_COMPLETION_TOKENS = 512
+MAX_CONTINUATION_TURNS = 2
 
 _client: Optional[Groq] = None
 _healed_universities: set[int] = set()
+
+
+def _create_completion(
+    client: Groq,
+    *,
+    model: str,
+    messages: list[dict],
+    temperature: float,
+    max_completion_tokens: int,
+):
+    """Call Groq chat completions with max_completion_tokens when supported by SDK, else max_tokens."""
+    limit_kwargs = {"max_tokens": max_completion_tokens}
+    try:
+        params = inspect.signature(client.chat.completions.create).parameters
+        if "max_completion_tokens" in params:
+            limit_kwargs = {"max_completion_tokens": max_completion_tokens}
+    except (TypeError, ValueError):
+        pass
+
+    return client.chat.completions.create(
+        model=model,
+        messages=messages,
+        temperature=temperature,
+        **limit_kwargs,
+    )
+
+
+def _generate_complete_answer(client: Groq, model_name: str, messages: list[dict]) -> Optional[str]:
+    """Generate a response and automatically continue only if truncated by token length."""
+    response = _create_completion(
+        client,
+        model=model_name,
+        messages=messages,
+        temperature=0.2,
+        max_completion_tokens=ANSWER_MAX_COMPLETION_TOKENS,
+    )
+    choice = response.choices[0]
+    chunk_text = getattr(choice.message, "content", None) or ""
+    if not chunk_text.strip():
+        return None
+
+    parts = [chunk_text]
+    finish_reason = getattr(choice, "finish_reason", None)
+    cont_messages = list(messages)
+
+    for _ in range(MAX_CONTINUATION_TURNS):
+        if finish_reason != "length":
+            break
+        cont_messages = cont_messages + [
+            {"role": "assistant", "content": "".join(parts)},
+            {
+                "role": "user",
+                "content": (
+                    "Your previous response was cut off due to length. "
+                    "Continue seamlessly from the exact character where you stopped. "
+                    "Do NOT repeat any already-written text or restart tables or headings."
+                ),
+            },
+        ]
+        cont_resp = _create_completion(
+            client,
+            model=model_name,
+            messages=cont_messages,
+            temperature=0.2,
+            max_completion_tokens=ANSWER_MAX_COMPLETION_TOKENS,
+        )
+        cont_choice = cont_resp.choices[0]
+        cont_text = getattr(cont_choice.message, "content", None) or ""
+        if not cont_text:
+            break
+        parts.append(cont_text)
+        finish_reason = getattr(cont_choice, "finish_reason", None)
+
+    return "".join(parts).strip() or None
 
 
 def _get_client() -> Groq:
@@ -136,13 +216,14 @@ def _reformulate_query(query: str, chat_history: list | None, client: Groq, curr
     candidate_models = [GROQ_MODEL] + [m for m in FALLBACK_MODELS if m != GROQ_MODEL]
     for model_name in candidate_models:
         try:
-            resp = client.chat.completions.create(
+            resp = _create_completion(
+                client,
                 model=model_name,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.1,
-                max_tokens=64,
+                max_completion_tokens=HELPER_MAX_COMPLETION_TOKENS,
             )
-            rewritten = resp.choices[0].message.content.strip().strip('"')
+            rewritten = (getattr(resp.choices[0].message, "content", None) or "").strip().strip('"')
             if rewritten and len(rewritten) > 3:
                 log.info("RAG query reformulated: %r -> %r", query, rewritten)
                 return rewritten
@@ -171,13 +252,15 @@ def _generate_paraphrases(query: str, client: Groq, current_date_str: str) -> li
     candidate_models = [GROQ_MODEL] + [m for m in FALLBACK_MODELS if m != GROQ_MODEL]
     for model_name in candidate_models:
         try:
-            resp = client.chat.completions.create(
+            resp = _create_completion(
+                client,
                 model=model_name,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.3,
-                max_tokens=96,
+                max_completion_tokens=HELPER_MAX_COMPLETION_TOKENS,
             )
-            lines = [l.strip().strip("-*123. ") for l in resp.choices[0].message.content.strip().split("\n") if l.strip()]
+            raw_content = (getattr(resp.choices[0].message, "content", None) or "").strip()
+            lines = [l.strip().strip("-*123. ") for l in raw_content.split("\n") if l.strip()]
             for line in lines:
                 if line and line.lower() not in [q.lower() for q in queries]:
                     queries.append(line)
@@ -334,13 +417,7 @@ def answer_query(
 
                 messages.append({"role": "user", "content": query})
 
-                response = client.chat.completions.create(
-                    model=model_name,
-                    messages=messages,
-                    temperature=0.2,
-                    max_tokens=512,
-                )
-                answer = response.choices[0].message.content.strip()
+                answer = _generate_complete_answer(client, model_name, messages)
                 if answer:
                     break
             except RateLimitError as e:
