@@ -106,10 +106,10 @@ try:
                 if col_name not in uni_columns:
                     conn.execute(text(f"ALTER TABLE universities ADD COLUMN {col_name} {col_type}"))
 
-    # Auto-ensure any existing universities have valid trial dates
+    # Auto-ensure approved universities have valid 14-day trial dates (pending institutions start trial on approval)
     from datetime import datetime, timezone, timedelta
     now_utc = datetime.now(timezone.utc)
-    for u in db_inst.query(University).all():
+    for u in db_inst.query(University).filter(University.status == "approved").all():
         if not u.subscription_status:
             u.subscription_status = "trial"
         if not u.subscription_plan:

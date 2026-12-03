@@ -20,6 +20,7 @@ from services.billing import (
     create_autopay_subscription,
     extend_subscription,
     sync_subscription_from_razorpay,
+    sync_expired_status,
 )
 
 
@@ -40,6 +41,7 @@ def render_billing_tab(db: Session, university: University, user: User) -> None:
             payment_id=payment_id,
         )
         if extended_uni:
+            st.session_state.university = extended_uni
             st.session_state["payment_processed"] = True
             st.toast("Payment confirmed. Subscription renewed.", icon="✓")
             # Clear query params quietly
@@ -49,8 +51,9 @@ def render_billing_tab(db: Session, university: University, user: User) -> None:
                 del st.query_params["payment_id"]
             st.rerun()
 
-    # Sync live Razorpay mandate status and fetch calm display summary
+    # Sync live Razorpay mandate status, expiry state, and fetch calm display summary
     sync_subscription_from_razorpay(university, db=db)
+    sync_expired_status(db, university)
     info = get_subscription_summary(university)
 
     st.markdown("<h3>Billing & Subscription</h3>", unsafe_allow_html=True)

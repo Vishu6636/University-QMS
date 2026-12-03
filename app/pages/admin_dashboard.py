@@ -32,11 +32,17 @@ from services.ticket_service import TicketService
 from services.kb_service import KBService
 from services.audit_service import AuditService
 from utils.timezone import to_ist
+from services.billing import is_subscription_active, sync_expired_status
 from app.components.billing_tab import render_billing_tab
 
 
 def render(db: Session, university: University, user: User) -> None:
     """Main admin portal layout with tabs."""
+    fresh_uni = db.query(University).filter(University.id == university.id).first()
+    if fresh_uni:
+        university = fresh_uni
+        st.session_state.university = fresh_uni
+    sync_expired_status(db, university)
 
     # ── 24-hour auto-cleanup of student query logs ────────────────────────────
     from datetime import datetime, timezone, timedelta
@@ -57,6 +63,11 @@ def render(db: Session, university: University, user: User) -> None:
         f"</p>",
         unsafe_allow_html=True,
     )
+
+    if not is_subscription_active(university):
+        st.warning(
+            "Your institution's trial or subscription period has ended. AI query services are paused until you recharge under the **Billing & Plan** tab."
+        )
 
     # Count leads for tab label badge
     lead_count = db.query(Lead).filter(Lead.university_id == university.id).count()

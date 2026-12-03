@@ -18,7 +18,7 @@ from models.base import SessionLocal
 from models.lead import Lead
 from services.auth_service import AuthService
 from services.rag_chat import answer_query
-from services.billing import is_subscription_active
+from services.billing import is_subscription_active, sync_expired_status
 
 
 def _get_client_ip() -> str:
@@ -126,6 +126,7 @@ def render() -> None:
         )
 
     # ── Subscription Entitlement Check (Calm Paused Notice) ────────────────────
+    sync_expired_status(db, uni)
     if not is_subscription_active(uni):
         st.markdown(
             f"""

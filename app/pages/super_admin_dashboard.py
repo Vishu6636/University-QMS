@@ -7,6 +7,7 @@ Allows managing onboarding requests and viewing cross-tenant usage metrics.
 import streamlit as st
 import pandas as pd
 import json
+from datetime import datetime, time, timedelta, timezone
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from models.university import University
@@ -14,7 +15,235 @@ from models.user import User, UserRole
 from models.ticket import Ticket
 from models.audit_log import AuditLog
 from services.audit_service import AuditService
-from utils.timezone import to_ist
+from services.billing import (
+    start_trial_period,
+    extend_university_access,
+    expire_university_access,
+    get_subscription_summary,
+    sync_expired_status,
+)
+from utils.timezone import IST, to_ist
+
+
+def _log_and_apply_access_change(
+    db: Session,
+    current_user: User,
+    target_uni: University,
+    *,
+    action: str,
+    note: str = "",
+    add_days: int | None = None,
+    exact_end_date: datetime | None = None,
+    mode: str = "trial",
+) -> None:
+    """Shared helper to extend or pause an institution's trial/plan and write an audit log."""
+    if action == "expire":
+        updated = expire_university_access(db, target_uni.id)
+        audit_action = "subscription_expired_manually"
+        success_msg = f"Paused access for **{target_uni.name}**. Recharge is now required to resume AI queries."
+    else:
+        updated = extend_university_access(
+            db,
+            target_uni.id,
+            add_days=add_days,
+            exact_end_date=exact_end_date,
+            mode=mode,
+        )
+        audit_action = "trial_extended" if mode == "trial" else "subscription_extended"
+        new_expiry_ist = to_ist(updated.subscription_expires_at).strftime("%d %b %Y, %I:%M %p IST") if updated and updated.subscription_expires_at else "—"
+        label = "Trial period" if mode == "trial" else "Active subscription"
+        success_msg = f"{label} updated for **{target_uni.name}**. Valid until **{new_expiry_ist}**."
+
+    if updated:
+        AuditService.log(
+            db,
+            university_id=updated.id,
+            actor_user_id=current_user.id,
+            action=audit_action,
+            target_type="University",
+            target_id=updated.id,
+            details={
+                "university_name": updated.name,
+                "mode": mode if action != "expire" else "expired",
+                "add_days": add_days,
+                "expires_at": updated.subscription_expires_at.isoformat() if updated.subscription_expires_at else None,
+                "note": note.strip() or None,
+            },
+        )
+        st.success(success_msg)
+        st.rerun()
+
+
+def _render_subscriptions_tab(db: Session, current_user: User) -> None:
+    """Super Admin control panel for monitoring and manually extending trials/plans."""
+    st.markdown("<h3>Trials & Subscription Control</h3>", unsafe_allow_html=True)
+    st.markdown(
+        "<p style='color:#6B6B6B; font-size:14px; margin-bottom: 1.25rem;'>"
+        "New institutions automatically receive a 14-day free trial upon approval. "
+        "Extend any institution's trial or active period below, or pause access when needed."
+        "</p>",
+        unsafe_allow_html=True,
+    )
+
+    approved_unis = (
+        db.query(University)
+        .filter(University.status == "approved")
+        .order_by(University.name)
+        .all()
+    )
+
+    if not approved_unis:
+        st.info("No approved institutions found yet.")
+        return
+
+    rows = []
+    summaries: dict[int, dict] = {}
+    active_trials = 0
+    paid_active = 0
+    paused_count = 0
+
+    for u in approved_unis:
+        sync_expired_status(db, u)
+        info = get_subscription_summary(u)
+        summaries[u.id] = info
+        if not info["is_active"]:
+            paused_count += 1
+        elif info["raw_status"] == "trial":
+            active_trials += 1
+        else:
+            paid_active += 1
+
+        exp_ist = to_ist(info["expires_at"]).strftime("%d %b %Y, %I:%M %p") if info.get("expires_at") else "—"
+        rows.append({
+            "Institution": u.name,
+            "Plan": info["plan_name"],
+            "Status": info["status_label"],
+            "Expires (IST)": exp_ist,
+            "Days Left": info["days_left"],
+            "Auto-Pay": "Yes" if info["has_autopay"] else "No",
+        })
+
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        st.metric("Active Trials", active_trials)
+    with c2:
+        st.metric("Paid Active", paid_active)
+    with c3:
+        st.metric("Paused / Expired", paused_count)
+    with c4:
+        st.metric("Approved Total", len(approved_unis))
+
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+    st.markdown("<hr style='border:0; border-top:1px solid #E5E5E5; margin: 1.5rem 0;'>", unsafe_allow_html=True)
+    st.markdown("<h4>Manage Institution Trial / Time Period</h4>", unsafe_allow_html=True)
+
+    uni_options = {
+        f"{u.name} ({summaries[u.id]['status_label']} • {summaries[u.id]['days_left']}d left)": u
+        for u in approved_unis
+    }
+    selected_label = st.selectbox(
+        "Select Institution",
+        options=list(uni_options.keys()),
+        key="super_admin_sub_uni_select",
+    )
+    selected_uni = uni_options[selected_label]
+    sel_info = summaries[selected_uni.id]
+    sel_exp_ist = to_ist(sel_info["expires_at"]).strftime("%d %b %Y, %I:%M %p IST") if sel_info.get("expires_at") else "—"
+
+    st.markdown(
+        f"<div class='uqms-card'>"
+        f"<div style='display:flex; justify-content:space-between; align-items:center;'>"
+        f"<h4 style='margin:0;'>{selected_uni.name}</h4>"
+        f"<span style='padding:4px 10px; border-radius:9999px; font-size:12px; font-weight:500; {sel_info['badge_style']}'>{sel_info['status_label']}</span>"
+        f"</div>"
+        f"<p style='margin:8px 0 2px 0; color:#52525B; font-size:13px;'>"
+        f"<b>Plan:</b> {sel_info['plan_name']} &bull; <b>Expires:</b> {sel_exp_ist} &bull; <b>Remaining:</b> {sel_info['days_left']} day(s)"
+        f"</p>"
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+    st.markdown("<p style='font-size:13px; color:#6B6B6B; margin-bottom:0.5rem;'><b>Quick Actions</b></p>", unsafe_allow_html=True)
+    q1, q2, q3, q4 = st.columns(4)
+    with q1:
+        if st.button("+7 Days Trial", key=f"btn_ext_7_{selected_uni.id}", use_container_width=True):
+            _log_and_apply_access_change(db, current_user, selected_uni, action="extend", add_days=7, mode="trial", note="Quick +7d trial extension")
+    with q2:
+        if st.button("+14 Days Trial", key=f"btn_ext_14_{selected_uni.id}", use_container_width=True):
+            _log_and_apply_access_change(db, current_user, selected_uni, action="extend", add_days=14, mode="trial", note="Quick +14d trial extension")
+    with q3:
+        if st.button("+30 Days Active (1 Mo)", key=f"btn_ext_30_{selected_uni.id}", use_container_width=True):
+            _log_and_apply_access_change(db, current_user, selected_uni, action="extend", add_days=30, mode="active", note="Quick +30d active extension")
+    with q4:
+        if st.button("End / Pause Now", key=f"btn_expire_now_{selected_uni.id}", use_container_width=True):
+            _log_and_apply_access_change(db, current_user, selected_uni, action="expire", note="Manual pause from Super Admin Console")
+
+    st.markdown("<div class='uqms-card' style='margin-top: 1rem;'>", unsafe_allow_html=True)
+    st.write("#### Custom Trial / Validity Extension")
+    action_type = st.selectbox(
+        "Adjustment Mode",
+        options=[
+            "Extend Trial Period (+N days)",
+            "Extend Active Plan (+N days)",
+            "Set Exact Trial End Date",
+            "Set Exact Active End Date",
+        ],
+        key=f"custom_mode_{selected_uni.id}",
+    )
+
+    with st.form(f"custom_trial_form_{selected_uni.id}"):
+        custom_days = None
+        custom_date = None
+        if "+N days" in action_type:
+            custom_days = st.number_input(
+                "Days to Add",
+                min_value=1,
+                max_value=365,
+                value=7,
+                step=1,
+                help="Adds days onto the current expiry if still active, or from today if already expired.",
+            )
+        else:
+            default_date = (to_ist(sel_info["expires_at"]) or datetime.now(IST)).date()
+            if default_date < datetime.now(IST).date():
+                default_date = datetime.now(IST).date() + timedelta(days=7)
+            custom_date = st.date_input(
+                "New Expiry Date (valid until 11:59 PM IST on selected date)",
+                value=default_date,
+                min_value=datetime.now(IST).date(),
+            )
+
+        reason_note = st.text_input(
+            "Reason / Note (optional, saved in audit log)",
+            placeholder="e.g. Extended pilot for admission season / offline payment",
+        )
+        submit_custom = st.form_submit_button("Apply Changes", use_container_width=True)
+
+    if submit_custom:
+        mode = "trial" if "Trial" in action_type else "active"
+        if custom_date is not None:
+            end_dt_ist = datetime.combine(custom_date, time(23, 59, 59), tzinfo=IST)
+            _log_and_apply_access_change(
+                db,
+                current_user,
+                selected_uni,
+                action="extend",
+                exact_end_date=end_dt_ist.astimezone(timezone.utc),
+                mode=mode,
+                note=reason_note,
+            )
+        else:
+            _log_and_apply_access_change(
+                db,
+                current_user,
+                selected_uni,
+                action="extend",
+                add_days=int(custom_days),
+                mode=mode,
+                note=reason_note,
+            )
+    st.markdown("</div>", unsafe_allow_html=True)
 
 
 def render(db: Session, current_user: User) -> None:
@@ -26,9 +255,10 @@ def render(db: Session, current_user: User) -> None:
         unsafe_allow_html=True,
     )
 
-    tab_pending, tab_all, tab_add_admin, tab_analytics, tab_complaints, tab_settings, tab_audit = st.tabs([
+    tab_pending, tab_all, tab_subs, tab_add_admin, tab_analytics, tab_complaints, tab_settings, tab_audit = st.tabs([
         "Pending Requests",
         "All Institutions",
+        "Trials & Billing",
         "Add Admin",
         "Platform Analytics",
         "Platform Complaints",
@@ -76,6 +306,8 @@ def render(db: Session, current_user: User) -> None:
                     if st.button("Approve", key=f"btn_app_{uni.id}", use_container_width=True):
                         try:
                             uni.status = "approved"
+                            if not uni.trial_ends_at:
+                                start_trial_period(db, uni, days=14, commit=False)
                             db.commit()
                             AuditService.log(db,
                                 university_id=uni.id,
@@ -83,9 +315,12 @@ def render(db: Session, current_user: User) -> None:
                                 action="admin_approval",
                                 target_type="University",
                                 target_id=uni.id,
-                                details={"university_name": uni.name},
+                                details={
+                                    "university_name": uni.name,
+                                    "trial_ends_at": uni.trial_ends_at.isoformat() if uni.trial_ends_at else None,
+                                },
                             )
-                            st.success(f"Approved {uni.name}! The admin can now log in.")
+                            st.success(f"Approved {uni.name}! 14-day free trial started automatically.")
                             st.rerun()
                         except Exception as e:
                             db.rollback()
@@ -153,13 +388,25 @@ def render(db: Session, current_user: User) -> None:
                 else:
                     badge_style = "background-color: #FEE2E2; color: #DC2626; border: 1px solid #FCA5A5;"
 
+                sub_line = ""
+                if uni.status == "approved":
+                    sync_expired_status(db, uni)
+                    sub_info = get_subscription_summary(uni)
+                    sub_line = (
+                        f"<p style='margin: 4px 0 0 0; font-size:13px; color:#52525B;'>"
+                        f"<b>Plan:</b> {sub_info['plan_name']} &bull; "
+                        f"<b>Access:</b> {sub_info['status_label']} &bull; "
+                        f"<b>Expires:</b> {sub_info['next_due_date_short']} ({sub_info['days_left']}d left)"
+                        f"</p>"
+                    )
                 st.markdown(
                     f"<div class='uqms-card'>"
                     f"<div style='display:flex; justify-content:space-between; align-items:center;'>"
                     f"<h3 style='margin:0;'>{uni.name}</h3>"
                     f"<span class='badge' style='{badge_style}'>{uni.status.upper()}</span>"
                     f"</div>"
-                    f"<p style='margin: 6px 0 2px 0; color:#6B6B6B;'><b>Slug:</b> {uni.slug} &bull; <b>Admin:</b> {admin_name} ({admin_email})</p>",
+                    f"<p style='margin: 6px 0 2px 0; color:#6B6B6B;'><b>Slug:</b> {uni.slug} &bull; <b>Admin:</b> {admin_name} ({admin_email})</p>"
+                    f"{sub_line}",
                     unsafe_allow_html=True
                 )
                 if uni.status == "rejected" and uni.rejection_reason:
@@ -228,7 +475,11 @@ def render(db: Session, current_user: User) -> None:
 
                 st.markdown("<hr style='border:0; border-top:1px solid #E5E5E5; margin: 1.5rem 0;'>", unsafe_allow_html=True)
 
-    # ── TAB 3: ADD ADMIN ──────────────────────────────────────────────────────
+    # ── TAB 3: TRIALS & BILLING ───────────────────────────────────────────────
+    with tab_subs:
+        _render_subscriptions_tab(db, current_user)
+
+    # ── TAB 4: ADD ADMIN ──────────────────────────────────────────────────────
     with tab_add_admin:
         st.markdown("<h3>Create Additional Admin</h3>", unsafe_allow_html=True)
         st.markdown(
@@ -472,7 +723,6 @@ def render(db: Session, current_user: User) -> None:
 
         from models.platform_complaint import PlatformComplaint, ComplaintStatus
         from models.user import User as UserModel
-        from datetime import datetime, timezone
 
         comp_status_filter = st.selectbox(
             "Filter by Complaint Status",

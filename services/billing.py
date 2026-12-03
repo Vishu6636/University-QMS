@@ -13,6 +13,7 @@ Features:
 """
 
 import os
+import math
 import hmac
 import hashlib
 import json
@@ -78,28 +79,71 @@ def _razorpay_error_message(resp: Any, fallback: str) -> str:
 
 # ── Entitlement & Status Checking ─────────────────────────────────────────────
 
+def _ensure_utc(dt: Optional[datetime]) -> Optional[datetime]:
+    """Normalize naive or offset-aware datetimes to UTC."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _effective_grace_days(university: University) -> int:
+    """Apply the 48-hour settlement grace buffer only to active paid plans, not trials."""
+    raw_status = (university.subscription_status or "trial").lower()
+    return GRACE_PERIOD_DAYS if raw_status == "active" else 0
+
+
+def sync_expired_status(db: Session, university: University) -> bool:
+    """
+    Persist 'expired' subscription_status once the trial/plan + grace cutoff has passed.
+    Returns True if the DB row was transitioned to 'expired'.
+    """
+    if not university or (university.status or "").lower() != "approved":
+        return False
+
+    raw_status = (university.subscription_status or "trial").lower()
+    if raw_status == "expired":
+        return False
+
+    expires_at = _ensure_utc(university.subscription_expires_at or university.trial_ends_at)
+    if not expires_at:
+        return False
+
+    cutoff = expires_at + timedelta(days=_effective_grace_days(university))
+    if datetime.now(timezone.utc) > cutoff:
+        university.subscription_status = "expired"
+        try:
+            db.commit()
+            db.refresh(university)
+            return True
+        except Exception:
+            db.rollback()
+    return False
+
+
 def is_subscription_active(university: University) -> bool:
     """
-    Check if a university's AI queries and admin access are entitled.
+    Check if a university's AI queries and subscription access are entitled.
     Returns True if:
-    1. Active or Trial and before subscription_expires_at, OR
-    2. Within the 2-day grace period buffer after subscription_expires_at.
+    1. Not explicitly marked 'expired', AND
+    2. Within expiry (plus the 2-day grace buffer for active paid subscriptions).
     """
     if not university:
         return False
 
+    raw_status = (university.subscription_status or "trial").lower()
+    if raw_status == "expired":
+        return False
+
     now = datetime.now(timezone.utc)
-    expires_at = university.subscription_expires_at or university.trial_ends_at
+    expires_at = _ensure_utc(university.subscription_expires_at or university.trial_ends_at)
 
     # If no date is set, allow default trial window
     if not expires_at:
         return True
 
-    # Ensure timezone awareness
-    if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
-
-    cutoff_with_grace = expires_at + timedelta(days=GRACE_PERIOD_DAYS)
+    cutoff_with_grace = expires_at + timedelta(days=_effective_grace_days(university))
     return now <= cutoff_with_grace
 
 
@@ -109,53 +153,65 @@ def get_subscription_summary(university: University) -> Dict[str, Any]:
     Urgency is subtle:
     - 'normal': > 3 days left
     - 'amber': <= 3 days left (subtle warning)
-    - 'grace': within 48h after expiry (renewal processing)
-    - 'expired': after grace period (calm paused state)
+    - 'grace': within 48h after expiry (paid plan renewal processing)
+    - 'expired': after trial/grace period (calm paused state)
     """
     now = datetime.now(timezone.utc)
     raw_status = (university.subscription_status or "trial").lower()
     plan_name = university.subscription_plan or "14-Day Free Trial"
-    expires_at = university.subscription_expires_at or university.trial_ends_at
+    expires_at = _ensure_utc(university.subscription_expires_at or university.trial_ends_at)
 
     if not expires_at:
         expires_at = now + timedelta(days=14)
-    elif expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
 
-    days_left = (expires_at.date() - now.date()).days
-    grace_cutoff = expires_at + timedelta(days=GRACE_PERIOD_DAYS)
+    days_left = max(0, math.ceil((expires_at - now).total_seconds() / 86400)) if expires_at > now else 0
+    grace_cutoff = expires_at + timedelta(days=_effective_grace_days(university))
+    is_trial = "trial" in raw_status or "trial" in plan_name.lower()
 
-    if now > grace_cutoff:
+    if raw_status == "expired" or now > grace_cutoff:
         status_label = "Paused"
         urgency = "expired"
         badge_style = "color: #71717A; background: #F4F4F5; border: 1px solid #E4E4E7;"
-        headline = "Subscription paused"
-        subtext = f"Plan expired on {expires_at.strftime('%d %b %Y')}. Renew to restore AI queries."
+        headline = "Free trial ended" if is_trial else "Subscription paused"
+        subtext = (
+            f"Trial ended on {expires_at.strftime('%d %b %Y')}. Recharge to restore AI queries."
+            if is_trial
+            else f"Plan expired on {expires_at.strftime('%d %b %Y')}. Renew to restore AI queries."
+        )
+        is_active = False
     elif now > expires_at:
         status_label = "Grace Period"
         urgency = "grace"
         badge_style = "color: #D97706; background: #FEF3C7; border: 1px solid #FDE68A;"
         headline = "Renewal in progress"
         subtext = f"Services remain fully active. Grace period ends {grace_cutoff.strftime('%d %b %Y')}."
+        is_active = True
     elif days_left <= 3:
-        status_label = "Trial Expiring Soon" if "trial" in raw_status else "Renewing Soon"
+        status_label = "Trial Expiring Soon" if raw_status == "trial" else "Renewing Soon"
         urgency = "amber"
         badge_style = "color: #D97706; background: #FFFBEB; border: 1px solid #FDE68A;"
         headline = f"{days_left} day{'s' if days_left != 1 else ''} remaining"
         subtext = f"Valid through {expires_at.strftime('%d %b %Y')}."
+        is_active = True
     else:
-        status_label = "Active Trial" if "trial" in raw_status else "Active"
+        status_label = "Active Trial" if raw_status == "trial" else "Active"
         urgency = "normal"
         badge_style = "color: #10B981; background: #ECFDF5; border: 1px solid #A7F3D0;"
-        headline = "Subscription active"
-        subtext = f"Renews on {expires_at.strftime('%d %b %Y')}."
+        headline = "Trial active" if raw_status == "trial" else "Subscription active"
+        subtext = (
+            f"Trial ends on {expires_at.strftime('%d %b %Y')}."
+            if raw_status == "trial"
+            else f"Renews on {expires_at.strftime('%d %b %Y')}."
+        )
+        is_active = True
 
     return {
         "plan_name": plan_name,
         "status_label": status_label,
         "raw_status": raw_status,
         "urgency": urgency,
-        "days_left": max(0, days_left),
+        "is_active": is_active,
+        "days_left": days_left,
         "expires_at": expires_at,
         "expires_at_formatted": expires_at.strftime("%B %d, %Y"),
         "next_due_date": expires_at.strftime("%B %d, %Y"),
@@ -438,7 +494,105 @@ def verify_webhook_signature(raw_body: bytes, signature: str) -> bool:
     return hmac.compare_digest(computed_signature, signature)
 
 
-# ── Unified Subscription Extension ────────────────────────────────────────────
+# ── Unified Subscription & Trial Lifecycle Controls ───────────────────────────
+
+def start_trial_period(
+    db: Session,
+    university: University,
+    days: int = 14,
+    commit: bool = True,
+) -> University:
+    """Start a fresh free trial window (default 14 days) when an institution is onboarded/approved."""
+    if days < 1:
+        raise ValueError("Trial duration must be at least 1 day.")
+
+    now = datetime.now(timezone.utc)
+    trial_end = now + timedelta(days=days)
+    university.subscription_status = "trial"
+    university.subscription_plan = f"{days}-Day Free Trial"
+    university.trial_ends_at = trial_end
+    university.subscription_expires_at = trial_end
+    if commit:
+        db.commit()
+        db.refresh(university)
+    return university
+
+
+def extend_university_access(
+    db: Session,
+    university_id: int,
+    *,
+    add_days: Optional[int] = None,
+    exact_end_date: Optional[datetime] = None,
+    mode: str = "trial",
+    plan_name: Optional[str] = None,
+) -> Optional[University]:
+    """
+    Super Admin control to manually extend an institution's trial or active access period.
+
+    - When ``add_days`` is provided, extends from the current expiry if still in the future,
+      or from ``now`` if already expired.
+    - When ``exact_end_date`` is provided, sets the expiry directly to that UTC timestamp.
+    """
+    if mode not in ("trial", "active"):
+        raise ValueError("mode must be 'trial' or 'active'.")
+    if add_days is None and exact_end_date is None:
+        raise ValueError("Provide either add_days or exact_end_date.")
+    if add_days is not None and add_days < 1:
+        raise ValueError("add_days must be at least 1.")
+
+    university = db.query(University).filter(University.id == university_id).first()
+    if not university:
+        return None
+
+    now = datetime.now(timezone.utc)
+    if exact_end_date is not None:
+        new_expiry = _ensure_utc(exact_end_date)
+    else:
+        current_expiry = _ensure_utc(university.subscription_expires_at or university.trial_ends_at)
+        raw_status = (university.subscription_status or "").lower()
+        base = current_expiry if (current_expiry and current_expiry > now and raw_status != "expired") else now
+        new_expiry = base + timedelta(days=add_days)
+
+    is_future = new_expiry > now
+    if mode == "trial":
+        university.subscription_status = "trial" if is_future else "expired"
+        university.trial_ends_at = new_expiry
+        university.subscription_expires_at = new_expiry
+        university.subscription_plan = plan_name or "Extended Free Trial"
+    else:
+        university.subscription_status = "active" if is_future else "expired"
+        university.subscription_expires_at = new_expiry
+        if plan_name:
+            university.subscription_plan = plan_name
+        elif not university.subscription_plan or "trial" in university.subscription_plan.lower():
+            university.subscription_plan = "Starter Plan (Extended)"
+
+    db.commit()
+    db.refresh(university)
+    return university
+
+
+def expire_university_access(
+    db: Session,
+    university_id: int,
+) -> Optional[University]:
+    """Immediately end/pause an institution's trial or subscription so recharge is required."""
+    university = db.query(University).filter(University.id == university_id).first()
+    if not university:
+        return None
+
+    now = datetime.now(timezone.utc)
+    raw_status = (university.subscription_status or "trial").lower()
+    university.subscription_status = "expired"
+    university.subscription_expires_at = now
+    if raw_status == "trial":
+        university.trial_ends_at = now
+
+    db.commit()
+    db.refresh(university)
+    return university
+
 
 def extend_subscription(
     db: Session,
@@ -450,19 +604,20 @@ def extend_subscription(
 ) -> Optional[University]:
     """
     Unified renewal handler for BOTH manual renewal and recurring AutoPay.
-    Extends subscription_expires_at by +30 days and sets subscription_status = 'active'.
+    Extends subscription_expires_at by +30 days (1 month) and sets subscription_status = 'active'.
     """
     university = db.query(University).filter(University.id == university_id).first()
     if not university:
         return None
 
     now = datetime.now(timezone.utc)
-    current_expiry = university.subscription_expires_at
+    raw_status = (university.subscription_status or "trial").lower()
+    current_expiry = _ensure_utc(university.subscription_expires_at or university.trial_ends_at)
 
-    # If current expiry is in the future, extend from current expiry.
-    # Otherwise, extend from today.
-    if current_expiry and current_expiry.replace(tzinfo=timezone.utc) > now:
-        new_expiry = current_expiry.replace(tzinfo=timezone.utc) + timedelta(days=days)
+    # If current non-expired window is still active, extend from current expiry.
+    # Otherwise, grant a full cycle starting from today.
+    if current_expiry and current_expiry > now and raw_status != "expired":
+        new_expiry = current_expiry + timedelta(days=days)
     else:
         new_expiry = now + timedelta(days=days)
 
