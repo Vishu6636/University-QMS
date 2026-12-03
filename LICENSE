@@ -1,0 +1,33 @@
+PROPRIETARY LICENSE — ALL RIGHTS RESERVED
+
+Copyright (c) 2026 Vishu Raj Srivastav
+All Rights Reserved.
+
+This repository and all source code, machine learning pipelines, model weights,
+prompt templates, database schemas, UI designs, scripts, documentation, and
+proprietary assets contained herein ("Software") are the exclusive intellectual
+property of Vishu Raj Srivastav.
+
+PERMITTED USE (EVALUATION ONLY):
+Permission is granted solely to view the contents of this repository in place
+for portfolio review, technical evaluation, or recruitment assessment, and to
+interact with the official live demonstration hosted by the author.
+
+PROHIBITED ACTIONS:
+Without express prior written permission from the copyright holder, you may NOT:
+1. Copy, fork for reuse, reproduce, mirror, or redistribute any portion of the
+   Software in any public or private repository, product, or service.
+2. Modify, adapt, translate, reverse-engineer for replication, or create
+   derivative works based on the Software or its architecture.
+3. Sell, license, sublicense, host, deploy, or commercially exploit the
+   Software or any component thereof.
+4. Scrape, harvest, or use any portion of this repository to train, fine-tune,
+   or evaluate automated code-generation or AI models.
+
+NO WARRANTY:
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.
+
+For licensing, pilot deployments, or institutional inquiries, contact:
+Vishu Raj Srivastav — 6vishu66@gmail.com

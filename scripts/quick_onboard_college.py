@@ -4,7 +4,7 @@
 Quick Onboarding CLI Tool.
 
 Usage:
-    python scripts/quick_onboard_college.py --name "CIPET Lucknow" --website "cipet.gov.in" --email "director@cipet.gov.in"
+    python scripts/quick_onboard_college.py --name "Greenfield University" --website "greenfield.edu" --email "admin@greenfield.edu"
 """
 
 import os
@@ -19,7 +19,7 @@ from services.onboarding import create_tenant_with_trial
 def main():
     parser = argparse.ArgumentParser(description="Quick Onboard a College into UQMS")
     parser.add_argument("--name", required=True, help="Full College / University Name")
-    parser.add_argument("--website", required=True, help="Official Website URL (e.g. cipet.gov.in)")
+    parser.add_argument("--website", required=True, help="Official Website URL (e.g. greenfield.edu)")
     parser.add_argument("--email", required=True, help="Admin / Director Email")
     parser.add_argument("--admin-name", default=None, help="Director / Admin Name")
     parser.add_argument("--trial-days", type=int, default=14, help="Trial duration in days")

@@ -40,3 +40,13 @@ models/intent/distilbert/
 
 # Scratch and internal temporary scripts
 scratch/
+
+# Client outreach and sales pitch (kept local only)
+outreach/
+pitch/
+
+# Real institution logos (keep only approved public demo logos tracked)
+app/assets/tenant_logos/*
+!app/assets/tenant_logos/DAYAL Group Of Institutions.png
+!app/assets/tenant_logos/*srmcem*
+!app/assets/tenant_logos/*ramswaroop*

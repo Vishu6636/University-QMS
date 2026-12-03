@@ -116,3 +116,9 @@ The `scripts/` directory contains small, focused tools for common maintenance ta
 ## Privacy and security
 
 Passwords are stored using bcrypt hashes. Configuration secrets are supplied through environment variables and excluded from version control. See [the privacy policy](UQMS_Privacy_Policy.md) for the application’s privacy statement.
+
+## License & Proprietary Notice
+
+Copyright © 2026 Vishu Raj Srivastav. **All Rights Reserved.**
+
+This repository is made viewable strictly for live evaluation and recruiter review. Copying, reproducing, modifying, redistributing, deploying, or creating derivative or commercial works from this codebase without prior written permission from the author is prohibited. See [LICENSE](./LICENSE) for full terms.
